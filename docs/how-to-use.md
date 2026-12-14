@@ -29,7 +29,7 @@ docker compose run --rm dev bash -lc '/workspace/build/drone_app grpc localhost:
 
 ## CLI Signatures
 
-`simulator_app [weather_config_file] [logs_dir] [listen_address]`
+`simulator_app [weather_config_file] [logs_dir] [listen_address] [gps_mode]`
 
 `drone_app [backend] [simulator_address] [steps] [dt_s] [altitude_config_file] [attitude_config_file] [mission_file] [logs_dir]`
 
@@ -37,6 +37,20 @@ Backend values:
 
 - `grpc` / `sim` / `simulation`: implemented
 - `hardware`: reserved placeholder, not implemented yet
+
+`gps_mode` is `measured` (default, seeded noise and sample-and-hold) or `perfect`
+(ideal GPS for regression comparisons). The measured mode changes controller
+feedback and may require different tuning; its default accuracy values are
+illustrative, not calibrated to a specific receiver.
+
+Control requires valid, fresh sensor groups and requests failsafe for invalid
+feedback, a frozen frame clock, runtime errors, or battery SOC at or below 5%.
+The simulator latches zero motor references until stopped and restarted; it
+must continue stepping for motors to spin down. A lost connection can prevent
+the request reaching the simulator. The threshold is provisional and there is
+no independent watchdog or hardware safety policy. The measured-GPS mode can
+produce unstable position/yaw response with the rotational plant; do not treat
+these scenarios as flight validation.
 
 ## Hardware Backend Activation Plan (When Implemented)
 

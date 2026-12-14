@@ -1,6 +1,7 @@
 #include "drone/runtime/control_session.h"
 
 #include <chrono>
+#include <cmath>
 #include <ctime>
 #include <fstream>
 #include <iomanip>
@@ -10,7 +11,6 @@
 #include "drone/config/altitude_controller_config.h"
 #include "drone/config/attitude_controller_config.h"
 #include "drone/model/components/altitude_controler.h"
-#include "drone/model/quadrocopter.h"
 #include "drone/runtime/real_drone.h"
 
 namespace {
@@ -63,35 +63,49 @@ std::string missionStatusToString(drone::mission::MissionStatus status) {
 namespace drone::runtime {
 
 int RunControlSession(
-    SimulationGateway& gateway,
+    SensorSource& sensor_source,
+    ActuatorSink& actuator_sink,
+    const std::function<void(double)>& advance,
     const std::string& altitude_config_file,
     const std::string& attitude_config_file,
     const std::string& mission_file,
     uint64_t steps,
     double dt_s,
     const std::filesystem::path& logs_dir) {
-    const std::string events_log_file = (logs_dir / "control_events.log").string();
-    std::ofstream events_log(events_log_file, std::ios::out | std::ios::trunc);
-    if (!events_log.is_open()) {
-        std::cerr << "Failed to open control log file: " << events_log_file << std::endl;
+    std::ofstream events_log;
+    double sim_elapsed_s = 0.0;
+    const auto fail = [&](const std::string& reason) {
+        std::cerr << "Control failsafe: " << reason << std::endl;
+        logEvent(events_log, sim_elapsed_s, "FAILSAFE reason='" + reason + "'");
+        try {
+            actuator_sink.enterFailsafe();
+        } catch (const std::exception& error) {
+            std::cerr << "Failsafe request failed: " << error.what() << std::endl;
+            logEvent(events_log, sim_elapsed_s, "FAILSAFE_REQUEST_FAILED reason='" + std::string(error.what()) + "'");
+        }
         return 1;
+    };
+    if (!std::isfinite(dt_s) || dt_s <= 0.0 || !advance) {
+        return fail("control session requires a positive finite timestep and an advance callback");
+    }
+    const std::string events_log_file = (logs_dir / "control_events.log").string();
+    events_log.open(events_log_file, std::ios::out | std::ios::trunc);
+    if (!events_log.is_open()) {
+        return fail("failed to open control log file: " + events_log_file);
     }
 
-    double sim_elapsed_s = 0.0;
     logEvent(events_log, sim_elapsed_s,
              "CONTROL_START steps=" + std::to_string(steps) +
              " dt_s=" + std::to_string(dt_s));
 
     drone::config::AltitudeControllerConfig alt_config;
     if (!alt_config.loadFromFile(altitude_config_file)) {
-        logEvent(events_log, sim_elapsed_s,
-                 "WARN altitude config load failed: '" + altitude_config_file + "' using defaults");
+        return fail("altitude config load failed: '" + altitude_config_file + "'");
     }
 
     drone::config::AttitudeControllerConfig att_config;
     if (!att_config.loadFromFile(attitude_config_file)) {
-        logEvent(events_log, sim_elapsed_s,
-                 "WARN attitude config load failed: '" + attitude_config_file + "' using defaults");
+        return fail("attitude config load failed: '" + attitude_config_file + "'");
     }
 
     drone::model::components::AltitudeController alt_ctrl(
@@ -123,9 +137,7 @@ int RunControlSession(
     if (!mission_file.empty()) {
         std::string mission_error;
         if (!real_drone.loadMissionFromFile(mission_file, &mission_error)) {
-            logEvent(events_log, sim_elapsed_s,
-                     "ERROR mission load failed: '" + mission_file + "' reason='" + mission_error + "'");
-            return 1;
+            return fail("mission load failed: '" + mission_file + "' reason='" + mission_error + "'");
         }
         real_drone.startMission();
         logEvent(events_log, sim_elapsed_s, "Loaded mission: '" + mission_file + "'");
@@ -134,9 +146,23 @@ int RunControlSession(
     drone::mission::MissionStatus last_mission_status = drone::mission::MissionStatus::IDLE;
     int last_mission_step_id = -1;
 
-    for (uint64_t i = 0; i < steps; ++i) {
+    double previous_timestamp_s = -1.0;
+    try {
+      for (uint64_t i = 0; i < steps; ++i) {
+        const SensorFrame sensors = sensor_source.readSensors();
+        const auto sensor_error = sensorFrameError(sensors);
+        if (!sensor_error.empty()) {
+            return fail(sensor_error);
+        }
+        if (previous_timestamp_s >= 0.0 && sensors.timestamp_s <= previous_timestamp_s) {
+            return fail("sensor frame clock did not advance");
+        }
+        previous_timestamp_s = sensors.timestamp_s;
+        if (sensors.battery_soc_percent <= 5.0) {
+            return fail("battery state of charge at or below 5 percent");
+        }
         if (real_drone.hasMissionLoaded()) {
-            real_drone.updateMission(gateway.readSensors(), dt_s);
+            real_drone.updateMission(sensors, dt_s);
 
             const auto mission_status = real_drone.getMissionStatus();
             const int mission_step_id = real_drone.getCurrentMissionStepId();
@@ -158,7 +184,8 @@ int RunControlSession(
             }
         }
 
-        runSimulationStep(real_drone, gateway, gateway, gateway, dt_s);
+        real_drone.update(dt_s, sensors, actuator_sink);
+        advance(dt_s);
         sim_elapsed_s += dt_s;
 
         if (real_drone.hasMissionLoaded()) {
@@ -171,6 +198,9 @@ int RunControlSession(
                 break;
             }
         }
+      }
+    } catch (const std::exception& error) {
+        return fail(error.what());
     }
 
     logEvent(events_log, sim_elapsed_s, "CONTROL_STOP");

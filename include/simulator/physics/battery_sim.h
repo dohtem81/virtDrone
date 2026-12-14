@@ -9,9 +9,17 @@
 
 namespace drone::simulator::physics {
 
+struct BatteryModelParams {
+    double cell_resistance_ohm = 0.003;
+    double thermal_capacity_j_per_c = 500.0;
+    double cooling_w_per_c = 1.0;
+    double ambient_temperature_c = 25.0;
+};
+
 class BatterySim final : public drone::model::components::Battery_base {
 public:
-    BatterySim(const std::string& name, const drone::model::components::BatterySpecs& specs);
+    BatterySim(const std::string& name, const drone::model::components::BatterySpecs& specs,
+               const BatteryModelParams& model = {});
 
     std::string getName() const override;
     double getVoltageV() const override;
@@ -20,6 +28,7 @@ public:
     double getRemainingCapacityMah() const override;
     double getRemainingEnergyWh() const override;
     double getWeightKg() const override;
+    double getTemperatureC() const;
 
     void setCurrentA(double current_a);
     void setStateOfChargePercent(double soc_percent);
@@ -28,6 +37,8 @@ public:
 private:
     std::string name_;
     drone::model::components::BatterySpecs specs_;
+    BatteryModelParams model_;
+    double temperature_c_;
     std::vector<drone::model::components::Battery_Cell> cells_;
 };
 

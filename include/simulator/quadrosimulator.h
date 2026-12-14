@@ -9,10 +9,12 @@
 #include "simulator/physics/thrust_model.h"
 #include "simulator/physics/battery_sim.h"
 #include "simulator/physics/gps_sim.h"
+#include "simulator/physics/rotation_dynamics.h"
 #include "simulator/environment/weather_model.h"
 #include "simulator/config/weather_config.h"
 #include "drone/model/drone_base.h"
 #include <array>
+#include <cstdint>
 #include <fstream>
 #include <memory>
 #include <string>
@@ -39,8 +41,10 @@ public:
 
     drone::runtime::SensorFrame readSensors() const override;
     void applyActuators(const drone::runtime::ActuatorFrame& actuator_frame) override;
+    void enterFailsafe() override;
     void step(double dt_s) override;
     void setWeatherConfig(const drone::simulator::config::WeatherConfig& weather_config);
+    void setGpsMeasurementSimulation(bool enabled, std::uint32_t seed = 42);
     bool setTelemetryLogFile(const std::string& telemetry_log_file);
 
 protected:
@@ -54,11 +58,12 @@ public:
 private:
     QuadroSimulation() = default;
     std::unique_ptr<drone::model::Quadrocopter> quad_;
-    double elapsed_s_;
+    double elapsed_s_{0.0};
     drone::Vector3 position_enu_m_{};
     drone::Vector3 velocity_enu_mps_{};
     drone::Vector3 acceleration_enu_ms2_{};
     drone::AttitudeYPR attitude_ypr_rad_{};
+    drone::simulator::physics::RotationState rotation_{};
     double altitude_m_{0.0};
     double vertical_speed_mps_{0.0};
     double desired_rpm_{0.0};
@@ -89,6 +94,7 @@ private:
     double sensed_motor_temperature_c_{0.0};
     double sensed_motor_rpm_{0.0};
     bool is_running_ = false;
+    bool failsafe_latched_ = false;
     std::string telemetry_log_file_ = "simulation_telemetry.csv";
     std::ofstream telemetry_log_stream_;
     bool telemetry_csv_header_written_ = false;

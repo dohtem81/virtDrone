@@ -11,11 +11,17 @@
 #include <array>
 #include <cmath>
 #include <memory>
+#include <stdexcept>
 #include <string>
 
 namespace drone::runtime {
 
 constexpr std::size_t kMotorCount = 4;
+
+struct SensorHealth {
+    bool valid = false;
+    double sample_time_s = 0.0;
+};
 
 struct SensorFrame {
     double altitude_m = 0.0;
@@ -37,7 +43,51 @@ struct SensorFrame {
     double yaw_rad = 0.0;
     double pitch_rad = 0.0;
     double roll_rad = 0.0;
+    double battery_current_a = 0.0;
+    double battery_temperature_c = 0.0;
+    double timestamp_s = 0.0;
+    SensorHealth gps_health{};
+    SensorHealth attitude_health{};
+    SensorHealth battery_health{};
+    SensorHealth motor_health{};
 };
+
+inline std::string sensorFrameError(const SensorFrame& frame) {
+    if (!std::isfinite(frame.timestamp_s) || frame.timestamp_s < 0.0) {
+        return "invalid sensor frame timestamp";
+    }
+    const auto fresh = [&frame](const SensorHealth& health, double max_age_s) {
+        return health.valid && std::isfinite(health.sample_time_s) &&
+               health.sample_time_s >= 0.0 && health.sample_time_s <= frame.timestamp_s &&
+               frame.timestamp_s - health.sample_time_s <= max_age_s;
+    };
+    if (!fresh(frame.gps_health, 1.0)) return "GPS measurement missing, invalid or stale";
+    if (!fresh(frame.attitude_health, 0.1)) return "attitude measurement missing, invalid or stale";
+    if (!fresh(frame.battery_health, 1.0)) return "battery measurement missing, invalid or stale";
+    if (!fresh(frame.motor_health, 1.0)) return "motor measurement missing, invalid or stale";
+
+    const std::array<double, 19> values{
+        frame.altitude_m, frame.position_enu_x_m, frame.position_enu_y_m, frame.position_enu_z_m,
+        frame.gps_latitude_deg, frame.gps_longitude_deg, frame.gps_altitude_m,
+        frame.gps_velocity_north_mps, frame.gps_velocity_east_mps, frame.gps_velocity_down_mps,
+        frame.battery_voltage_v, frame.battery_soc_percent, frame.battery_current_a,
+        frame.battery_temperature_c, frame.motor_temperature_c, frame.motor_rpm,
+        frame.yaw_rad, frame.pitch_rad, frame.roll_rad};
+    if (!std::all_of(values.begin(), values.end(), [](double value) { return std::isfinite(value); }) ||
+        !std::all_of(frame.motor_rpm_each.begin(), frame.motor_rpm_each.end(),
+                     [](double value) { return std::isfinite(value) && value >= 0.0; }) ||
+        !std::all_of(frame.motor_temperature_c_each.begin(), frame.motor_temperature_c_each.end(),
+                     [](double value) { return std::isfinite(value); })) {
+        return "sensor frame contains invalid numeric values";
+    }
+    if (frame.gps_latitude_deg < -90.0 || frame.gps_latitude_deg > 90.0 ||
+        frame.gps_longitude_deg < -180.0 || frame.gps_longitude_deg > 180.0 ||
+        frame.battery_voltage_v < 0.0 || frame.battery_current_a < 0.0 ||
+        frame.battery_soc_percent < 0.0 || frame.battery_soc_percent > 100.0 || frame.motor_rpm < 0.0) {
+        return "sensor frame contains out-of-range values";
+    }
+    return {};
+}
 
 struct ActuatorFrame {
     double desired_motor_rpm = 0.0;
@@ -83,6 +133,7 @@ class ActuatorSink {
 public:
     virtual ~ActuatorSink() = default;
     virtual void applyActuators(const ActuatorFrame& actuator_frame) = 0;
+    virtual void enterFailsafe() = 0;
 };
 
 class RealDrone {
@@ -185,6 +236,10 @@ public:
         if (!mission_loaded_) {
             return;
         }
+        const auto error = sensorFrameError(sensor_frame);
+        if (!error.empty()) {
+            throw std::invalid_argument(error);
+        }
         mission_executor_.update(*this, sensor_frame, dt_s);
     }
 
@@ -209,7 +264,20 @@ public:
     }
 
     void update(double dt_s, const SensorSource& sensor_source, ActuatorSink& actuator_sink) {
-        const SensorFrame sensors = sensor_source.readSensors();
+        if (!std::isfinite(dt_s) || dt_s <= 0.0) {
+            throw std::invalid_argument("Control update time must be finite and positive");
+        }
+        update(dt_s, sensor_source.readSensors(), actuator_sink);
+    }
+
+    void update(double dt_s, const SensorFrame& sensors, ActuatorSink& actuator_sink) {
+        if (!std::isfinite(dt_s) || dt_s <= 0.0) {
+            throw std::invalid_argument("Control update time must be finite and positive");
+        }
+        const auto error = sensorFrameError(sensors);
+        if (!error.empty()) {
+            throw std::invalid_argument(error);
+        }
 
         double sensed_avg_motor_rpm = sensors.motor_rpm;
         double rpm_sum = 0.0;
@@ -275,12 +343,14 @@ public:
             }
         }
 
-        const double yaw_error_rad = effective_yaw_rad - sensors.yaw_rad;
+        constexpr double kFullTurnRad = 6.283185307179586;
+        const double yaw_error_rad = std::remainder(effective_yaw_rad - sensors.yaw_rad, kFullTurnRad);
         const double pitch_error_rad = effective_pitch_rad - sensors.pitch_rad;
         const double roll_error_rad = effective_roll_rad - sensors.roll_rad;
 
         // PD control with derivative damping
-        const double yaw_error_rate_rad_s = (yaw_error_rad - prev_yaw_error_rad_) / dt_s;
+        const double yaw_error_rate_rad_s =
+            std::remainder(yaw_error_rad - prev_yaw_error_rad_, kFullTurnRad) / dt_s;
         const double pitch_error_rate_rad_s = (pitch_error_rad - prev_pitch_error_rad_) / dt_s;
         const double roll_error_rate_rad_s = (roll_error_rad - prev_roll_error_rad_) / dt_s;
         

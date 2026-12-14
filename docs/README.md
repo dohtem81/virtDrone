@@ -10,6 +10,7 @@ This folder contains the project documentation for architecture, runtime usage, 
 - [Simulation and Control Interaction](tutorials/simulation-real-drone-interaction.md)
 - [Current State](current-state.md)
 - [Roadmap](roadmap.md)
+- [Hardware and Simulation Separation Plan](hardware-simulation-separation-plan.md)
 - [Changelog](changelog.md)
 - [Latest Validation Summary](../reports/refactor-validation-summary.html)
 

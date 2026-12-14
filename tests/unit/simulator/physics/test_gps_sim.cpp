@@ -53,3 +53,38 @@ TEST_CASE("GPSSim setAltitudeM keeps latitude/longitude unchanged", "[GPSSim]") 
     REQUIRE(after.longitude_deg == Catch::Approx(before.longitude_deg).margin(1e-12));
     REQUIRE(after.altitude_m == Catch::Approx(42.0).margin(1e-12));
 }
+
+TEST_CASE("GPSSim samples reproducible noisy position and velocity at its configured rate", "[GPSSim]") {
+    const drone::model::components::GPSSensorSpecs specs(2.0, 3.0, 0.5, 5);
+    drone::simulator::physics::GPSSim first("first", specs);
+    drone::simulator::physics::GPSSim second("second", specs);
+    first.setMeasurementSimulation(true, 123);
+    second.setMeasurementSimulation(true, 123);
+
+    const drone::Vector3 position(10.0, 20.0, 30.0);
+    const drone::Vector3 velocity(1.0, 2.0, 3.0);
+    first.updateFromEnu(position, velocity, 0.01);
+    second.updateFromEnu(position, velocity, 0.01);
+    const auto sample = first.getPosition();
+    const auto sample_velocity = first.getVelocity();
+    REQUIRE(second.getPosition().latitude_deg == sample.latitude_deg);
+    REQUIRE(second.getVelocity().east_mps == sample_velocity.east_mps);
+
+    first.updateFromEnu(drone::Vector3(100.0, 200.0, 300.0), velocity, 0.1);
+    REQUIRE(first.getPosition().latitude_deg == sample.latitude_deg);
+    REQUIRE(first.getPosition().altitude_m == sample.altitude_m);
+    first.updateFromEnu(drone::Vector3(100.0, 200.0, 300.0), velocity, 0.1);
+    REQUIRE(first.getPosition().altitude_m > 280.0);
+    REQUIRE(first.getPosition().latitude_deg != sample.latitude_deg);
+}
+
+TEST_CASE("GPSSim does not resample immediately after a rounded sample boundary", "[GPSSim]") {
+    const drone::model::components::GPSSensorSpecs specs(2.0, 3.0, 0.5, 5);
+    drone::simulator::physics::GPSSim gps("gps", specs);
+    gps.setMeasurementSimulation(true, 123);
+    gps.updateFromEnu(drone::Vector3(), drone::Vector3(), 0.0);
+    gps.updateFromEnu(drone::Vector3(10.0, 0.0, 0.0), drone::Vector3(), 0.2 - 1e-14);
+    const auto sample = gps.getPosition();
+    gps.updateFromEnu(drone::Vector3(100.0, 0.0, 0.0), drone::Vector3(), 0.001);
+    REQUIRE(gps.getPosition().longitude_deg == sample.longitude_deg);
+}

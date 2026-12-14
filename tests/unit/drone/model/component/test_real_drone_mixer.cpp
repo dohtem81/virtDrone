@@ -24,6 +24,7 @@ public:
     void applyActuators(const drone::runtime::ActuatorFrame& actuator_frame) override {
         last_frame = actuator_frame;
     }
+    void enterFailsafe() override {}
 
     drone::runtime::ActuatorFrame last_frame{};
 };
@@ -47,6 +48,8 @@ TEST_CASE("RealDrone splits common reference with yaw differential", "[RealDrone
     real_drone.setAttitudeGains(100.0, 0.0, 0.0, 0.0, 0.0, 0.0);
 
     drone::runtime::SensorFrame sensors;
+    sensors.gps_health.valid = sensors.attitude_health.valid =
+        sensors.battery_health.valid = sensors.motor_health.valid = true;
     sensors.altitude_m = 0.0;
     sensors.yaw_rad = 0.0;
 
@@ -82,6 +85,8 @@ TEST_CASE("RealDrone preserves common reference while scaling differential on sa
     real_drone.setAttitudeGains(0.0, 0.0, 0.0, 0.0, 5000.0, 0.0);
 
     drone::runtime::SensorFrame sensors;
+    sensors.gps_health.valid = sensors.attitude_health.valid =
+        sensors.battery_health.valid = sensors.motor_health.valid = true;
     sensors.roll_rad = 0.0;
 
     StaticSensorSource sensor_source(sensors);

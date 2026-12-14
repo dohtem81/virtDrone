@@ -21,6 +21,10 @@ public:
         last_actuators_ = actuator_frame;
     }
 
+    void enterFailsafe() override {
+        events_.push_back("failsafe");
+    }
+
     void step(double dt_s) override {
         events_.push_back("step");
         last_dt_s_ = dt_s;
@@ -62,6 +66,8 @@ TEST_CASE("simulation RPC service and stub preserve gateway call order", "[Simul
     drone::runtime::SimulationGatewayRpcStub stub(service);
 
     drone::runtime::SensorFrame sensors;
+    sensors.gps_health.valid = sensors.attitude_health.valid =
+        sensors.battery_health.valid = sensors.motor_health.valid = true;
     sensors.altitude_m = 0.0;
     gateway.setSensors(sensors);
 

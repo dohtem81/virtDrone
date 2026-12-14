@@ -63,7 +63,8 @@ void logEvent(std::ofstream& events_log, double sim_elapsed_s, const std::string
                << message << "\n";
 }
 
-bool parseArgs(int argc, char** argv, std::string& weather_config_file, std::string& logs_dir, std::string& listen_address) {
+bool parseArgs(int argc, char** argv, std::string& weather_config_file, std::string& logs_dir,
+               std::string& listen_address, std::string& gps_mode) {
     if (argc >= 2) {
         weather_config_file = argv[1];
     }
@@ -73,7 +74,10 @@ bool parseArgs(int argc, char** argv, std::string& weather_config_file, std::str
     if (argc >= 4) {
         listen_address = argv[3];
     }
-    return true;
+    if (argc >= 5) {
+        gps_mode = argv[4];
+    }
+    return gps_mode == "measured" || gps_mode == "perfect";
 }
 
 }  // namespace
@@ -82,10 +86,11 @@ int main(int argc, char** argv) {
     std::string weather_config_file = "config/weather.yaml";
     std::string logs_dir;
     std::string listen_address = "0.0.0.0:50051";
+    std::string gps_mode = "measured";
     double sim_elapsed_s = 0.0;
 
-    if (!parseArgs(argc, argv, weather_config_file, logs_dir, listen_address)) {
-        std::cerr << "Usage: " << argv[0] << " [weather_config_file] [logs_dir] [listen_address]" << std::endl;
+    if (!parseArgs(argc, argv, weather_config_file, logs_dir, listen_address, gps_mode)) {
+        std::cerr << "Usage: " << argv[0] << " [weather_config_file] [logs_dir] [listen_address] [measured|perfect]" << std::endl;
         std::cerr << "  weather_config_file: YAML config file path (default: config/weather.yaml)" << std::endl;
         std::cerr << "  logs_dir: output directory for simulation_telemetry.csv and simulation_events.log (optional, default: docs/tutorials)" << std::endl;
         std::cerr << "  listen_address: gRPC listen address (default: 0.0.0.0:50051)" << std::endl;
@@ -147,6 +152,7 @@ int main(int argc, char** argv) {
         0.01);
 
     sim->setWeatherConfig(weather_config);
+    sim->setGpsMeasurementSimulation(gps_mode == "measured");
     if (!sim->setTelemetryLogFile(telemetry_log_file)) {
         logEvent(events_log, sim_elapsed_s, "ERROR failed to open telemetry csv: '" + telemetry_log_file + "'");
         return 1;

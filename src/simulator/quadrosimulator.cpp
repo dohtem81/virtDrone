@@ -7,11 +7,13 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <ctime>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <sstream>
+#include <stdexcept>
 
 namespace {
 
@@ -39,13 +41,27 @@ drone::runtime::SensorFrame QuadroSimulation::readSensors() const {
         return sensor_frame;
     }
 
+    sensor_frame.timestamp_s = elapsed_s_;
     sensor_frame.altitude_m = quad_->getAltitudeM();
-    sensor_frame.position_enu_x_m = position_enu_m_.x;
-    sensor_frame.position_enu_y_m = position_enu_m_.y;
-    sensor_frame.position_enu_z_m = position_enu_m_.z;
     if (quad_->getGPS()) {
         const auto gps_position = quad_->getGPS()->getPosition();
         const auto gps_velocity = quad_->getGPS()->getVelocity();
+        const auto* gps_sim = dynamic_cast<const drone::simulator::physics::GPSSim*>(quad_->getGPS());
+        if (gps_sim) {
+            sensor_frame.gps_health = {
+                is_running_ && gps_sim->hasMeasurement() &&
+                    gps_sim->getStatus() == drone::model::sensors::SensorStatus::ACTIVE,
+                std::max(0.0, elapsed_s_ - gps_sim->measurementAgeS())};
+            const auto& reference = gps_sim->getReferenceGeodetic();
+            constexpr double earth_radius_m = 6378137.0;
+            constexpr double deg_to_rad = 0.017453292519943295;
+            const double cos_lat = std::max(1.0e-6, std::abs(std::cos(reference.latitude_deg * deg_to_rad)));
+            sensor_frame.position_enu_x_m =
+                (gps_position.longitude_deg - reference.longitude_deg) * deg_to_rad * earth_radius_m * cos_lat;
+            sensor_frame.position_enu_y_m =
+                (gps_position.latitude_deg - reference.latitude_deg) * deg_to_rad * earth_radius_m;
+            sensor_frame.position_enu_z_m = gps_position.altitude_m - reference.altitude_m;
+        }
         sensor_frame.gps_latitude_deg = gps_position.latitude_deg;
         sensor_frame.gps_longitude_deg = gps_position.longitude_deg;
         sensor_frame.gps_altitude_m = gps_position.altitude_m;
@@ -55,30 +71,40 @@ drone::runtime::SensorFrame QuadroSimulation::readSensors() const {
     }
     sensor_frame.battery_voltage_v = quad_->getBatteryVoltageV();
     sensor_frame.battery_soc_percent = quad_->getBatterySOC();
-    sensor_frame.motor_temperature_c = quad_->getTemperatureC();
+    if (quad_->getBattery()) {
+        sensor_frame.battery_health = {is_running_, elapsed_s_};
+        sensor_frame.battery_current_a = quad_->getBattery()->getCurrentA();
+        const auto* battery_sim = dynamic_cast<const drone::simulator::physics::BatterySim*>(quad_->getBattery());
+        if (battery_sim) {
+            sensor_frame.battery_temperature_c = battery_sim->getTemperatureC();
+        }
+    }
     sensor_frame.yaw_rad = attitude_ypr_rad_.yaw_rad;
     sensor_frame.pitch_rad = attitude_ypr_rad_.pitch_rad;
     sensor_frame.roll_rad = attitude_ypr_rad_.roll_rad;
+    sensor_frame.attitude_health = {is_running_, elapsed_s_};
 
     const auto& motors = quad_->getMotors();
+    sensor_frame.motor_health = {is_running_ && motors.size() == drone::runtime::kMotorCount, elapsed_s_};
     sensor_frame.motor_rpm = motors.empty() ? 0.0 : motors[0].getSpeedRPM();
+    sensor_frame.motor_temperature_c = motors.empty() ? 0.0 : motors[0].getTemperatureReading().temperature;
     for (std::size_t i = 0; i < motors.size() && i < sensor_frame.motor_rpm_each.size(); ++i) {
         sensor_frame.motor_rpm_each[i] = motors[i].getSpeedRPM();
-        sensor_frame.motor_temperature_c_each[i] = motors[i].getTemperatureC();
+        sensor_frame.motor_temperature_c_each[i] = motors[i].getTemperatureReading().temperature;
     }
     return sensor_frame;
 }
 
 void QuadroSimulation::applyActuators(const drone::runtime::ActuatorFrame& actuator_frame) {
+    if (failsafe_latched_) {
+        throw std::logic_error("Simulator failsafe is latched");
+    }
     desired_rpm_ = actuator_frame.desired_motor_rpm;
     common_motor_rpm_ = actuator_frame.common_motor_rpm;
     desired_motor_rpm_each_ = actuator_frame.desired_motor_rpm_each;
     yaw_control_rpm_ = actuator_frame.yaw_control_rpm;
     pitch_control_rpm_ = actuator_frame.pitch_control_rpm;
     roll_control_rpm_ = actuator_frame.roll_control_rpm;
-    attitude_ypr_rad_.yaw_rad = actuator_frame.desired_yaw_rad;
-    attitude_ypr_rad_.pitch_rad = actuator_frame.desired_pitch_rad;
-    attitude_ypr_rad_.roll_rad = actuator_frame.desired_roll_rad;
     target_altitude_m_ = actuator_frame.target_altitude_m;
     target_error_m_ = actuator_frame.target_error_m;
     p_component_rpm_ = actuator_frame.p_component_rpm;
@@ -100,12 +126,33 @@ void QuadroSimulation::applyActuators(const drone::runtime::ActuatorFrame& actua
     sensed_motor_rpm_ = actuator_frame.sensed_motor_rpm;
 }
 
+void QuadroSimulation::enterFailsafe() {
+    failsafe_latched_ = true;
+    desired_rpm_ = 0.0;
+    common_motor_rpm_ = 0.0;
+    desired_motor_rpm_each_.fill(0.0);
+    yaw_control_rpm_ = 0.0;
+    pitch_control_rpm_ = 0.0;
+    roll_control_rpm_ = 0.0;
+}
+
 void QuadroSimulation::step(double dt_s) {
+    if (!std::isfinite(dt_s) || dt_s <= 0.0 || dt_s > 1.0) {
+        throw std::invalid_argument("Simulator timestep must be finite and in (0, 1] seconds");
+    }
     onStep(dt_s);
 }
 
 void QuadroSimulation::setWeatherConfig(const drone::simulator::config::WeatherConfig& weather_config) {
     weather_model_.setConfig(weather_config);
+}
+
+void QuadroSimulation::setGpsMeasurementSimulation(bool enabled, std::uint32_t seed) {
+    auto* gps_sim = dynamic_cast<drone::simulator::physics::GPSSim*>(quad_->getGPS());
+    if (!gps_sim) {
+        throw std::logic_error("Simulated GPS is not available");
+    }
+    gps_sim->setMeasurementSimulation(enabled, seed);
 }
 
 bool QuadroSimulation::setTelemetryLogFile(const std::string& telemetry_log_file) {
@@ -122,10 +169,17 @@ bool QuadroSimulation::setTelemetryLogFile(const std::string& telemetry_log_file
 void QuadroSimulation::onStart() {
     if (!is_running_) {
         is_running_ = true;
+        failsafe_latched_ = false;
         elapsed_s_ = 0.0;
         position_enu_m_ = drone::Vector3(0.0, 0.0, altitude_m_);
         velocity_enu_mps_ = drone::Vector3(0.0, 0.0, vertical_speed_mps_);
         acceleration_enu_ms2_ = drone::Vector3();
+        if (auto* gps_sim = dynamic_cast<drone::simulator::physics::GPSSim*>(quad_->getGPS())) {
+            gps_sim->updateFromEnu(position_enu_m_, velocity_enu_mps_, 0.0);
+        }
+        for (auto& motor : quad_->getMotors()) {
+            drone::simulator::physics::MotorPhysics::updateTemperature(motor, 0);
+        }
 
         if (!telemetry_log_stream_.is_open()) {
             setTelemetryLogFile(telemetry_log_file_);
@@ -149,7 +203,8 @@ void QuadroSimulation::onStart() {
                 << "weather_total_ax,weather_total_ay,weather_total_az,"
                 << "weather_steady_ax,weather_steady_ay,weather_steady_az,"
                 << "weather_gust_ax,weather_gust_ay,weather_gust_az,"
-                << "weather_turb_ax,weather_turb_ay,weather_turb_az\n";
+                << "weather_turb_ax,weather_turb_ay,weather_turb_az,"
+                << "battery_current_a,battery_temperature_c\n";
             telemetry_csv_header_written_ = true;
         }
     }
@@ -215,14 +270,21 @@ void QuadroSimulation::onStep(double delta_time_s) {
         
         // Calculate thrust from all motors and update altitude
         double total_thrust_n = 0.0;
+        std::array<double, drone::runtime::kMotorCount> motor_thrust_n{};
+        std::array<double, drone::runtime::kMotorCount> motor_torque_nm{};
         drone::simulator::physics::ThrustModelParams thrust_params;
         thrust_params.kT = 1.5e-5;  // Thrust coefficient for small quadcopter props
         thrust_params.kQ = 1.5e-6;  // Torque coefficient (typically kQ = kT / 10)
         thrust_params.diameter_m = 0.3;  // Will be overridden by motor specs
         thrust_params.shape_coeff = 1.0;  // Will be overridden by motor specs
         
-        for (const auto& motor : motors) {
-            total_thrust_n += drone::simulator::physics::ThrustModel::computeThrustN(&motor, thrust_params);
+        if (motors.size() != drone::runtime::kMotorCount) {
+            throw std::logic_error("Quadrotor dynamics require four motors");
+        }
+        for (std::size_t i = 0; i < motors.size(); ++i) {
+            motor_thrust_n[i] = drone::simulator::physics::ThrustModel::computeThrustN(&motors[i], thrust_params);
+            motor_torque_nm[i] = drone::simulator::physics::ThrustModel::computeTorqueNm(&motors[i], thrust_params);
+            total_thrust_n += motor_thrust_n[i];
         }
         
         // Calculate net force and acceleration in ENU coordinates
@@ -256,17 +318,21 @@ void QuadroSimulation::onStep(double delta_time_s) {
             position_enu_m_.z = 0.0;
             velocity_enu_mps_ = drone::Vector3(0.0, 0.0, 0.0);
             acceleration_enu_ms2_ = drone::Vector3(0.0, 0.0, 0.0);
+            rotation_.angular_velocity_body_rad_s = drone::Vector3();
+        } else {
+            drone::simulator::physics::integrateRotation(rotation_, motor_thrust_n, motor_torque_nm, delta_time_s);
+            attitude_ypr_rad_ = drone::simulator::physics::rotationAttitude(rotation_);
         }
 
         // Legacy compatibility mirrors
         altitude_m_ = position_enu_m_.z;
         vertical_speed_mps_ = velocity_enu_mps_.z;
         
-        // Update GPS from perfect simulator state
+        // Feed plant state to the simulated GPS; the GPS owns the measurement.
         if (quad_->getGPS()) {
             auto* gps_sim = dynamic_cast<drone::simulator::physics::GPSSim*>(quad_->getGPS());
             if (gps_sim) {
-                gps_sim->setPerfectEnuState(position_enu_m_, velocity_enu_mps_);
+                gps_sim->updateFromEnu(position_enu_m_, velocity_enu_mps_, delta_time_s);
             }
         }
         
@@ -294,6 +360,8 @@ void QuadroSimulation::onStep(double delta_time_s) {
         // Get battery data
         double battery_capacity = quad_->getBattery() ? quad_->getBattery()->getRemainingCapacityMah() : 0.0;
         double battery_soc = quad_->getBattery() ? quad_->getBattery()->getStateOfChargePercent() : 0.0;
+        const auto* battery_sim = dynamic_cast<const drone::simulator::physics::BatterySim*>(quad_->getBattery());
+        const double battery_temperature = battery_sim ? battery_sim->getTemperatureC() : 0.0;
         // battery_voltage already declared above
         
         // Get altitude and velocity from GPS
@@ -373,7 +441,9 @@ void QuadroSimulation::onStep(double delta_time_s) {
                 << weather_sample_.gust_accel_enu_ms2.z << ","
                 << weather_sample_.turbulence_accel_enu_ms2.x << ","
                 << weather_sample_.turbulence_accel_enu_ms2.y << ","
-                << weather_sample_.turbulence_accel_enu_ms2.z << "\n";
+                << weather_sample_.turbulence_accel_enu_ms2.z << ","
+                << total_current << ","
+                << battery_temperature << "\n";
         }
     }
 }

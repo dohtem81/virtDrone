@@ -1,7 +1,39 @@
 #include "drone/runtime/simulation_gateway_grpc.h"
 #include "drone/runtime/simulation_gateway_factory.h"
+#include "drone/runtime/control_session.h"
+
+#include <chrono>
+#include <cmath>
+#include <stdexcept>
+
+namespace {
+
+void checkRpcStatus(const ::grpc::Status& status, const char* operation) {
+    if (!status.ok()) {
+        throw std::runtime_error(std::string(operation) + " failed: " + status.error_message());
+    }
+}
+
+void setDeadline(::grpc::ClientContext& context) {
+    context.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(3));
+}
+
+}  // namespace
 
 namespace drone::runtime {
+
+namespace {
+
+void setHealth(virtDrone::runtime::SensorHealth* output, const SensorHealth& health) {
+    output->set_valid(health.valid);
+    output->set_sample_time_s(health.sample_time_s);
+}
+
+SensorHealth readHealth(const virtDrone::runtime::SensorHealth& health) {
+    return {health.valid(), health.sample_time_s()};
+}
+
+}  // namespace
 
 virtDrone::runtime::SensorFrame ToProto(const SensorFrame& frame) {
     virtDrone::runtime::SensorFrame proto;
@@ -28,6 +60,13 @@ virtDrone::runtime::SensorFrame ToProto(const SensorFrame& frame) {
     proto.set_yaw_rad(frame.yaw_rad);
     proto.set_pitch_rad(frame.pitch_rad);
     proto.set_roll_rad(frame.roll_rad);
+    proto.set_battery_current_a(frame.battery_current_a);
+    proto.set_battery_temperature_c(frame.battery_temperature_c);
+    proto.set_timestamp_s(frame.timestamp_s);
+    setHealth(proto.mutable_gps_health(), frame.gps_health);
+    setHealth(proto.mutable_attitude_health(), frame.attitude_health);
+    setHealth(proto.mutable_battery_health(), frame.battery_health);
+    setHealth(proto.mutable_motor_health(), frame.motor_health);
     return proto;
 }
 
@@ -56,6 +95,13 @@ SensorFrame FromProto(const virtDrone::runtime::SensorFrame& frame) {
     out.yaw_rad = frame.yaw_rad();
     out.pitch_rad = frame.pitch_rad();
     out.roll_rad = frame.roll_rad();
+    out.battery_current_a = frame.battery_current_a();
+    out.battery_temperature_c = frame.battery_temperature_c();
+    out.timestamp_s = frame.timestamp_s();
+    out.gps_health = readHealth(frame.gps_health());
+    out.attitude_health = readHealth(frame.attitude_health());
+    out.battery_health = readHealth(frame.battery_health());
+    out.motor_health = readHealth(frame.motor_health());
     return out;
 }
 
@@ -140,25 +186,48 @@ GrpcSimulationGatewayClient::GrpcSimulationGatewayClient(std::shared_ptr<::grpc:
 
 SensorFrame GrpcSimulationGatewayClient::readSensors() const {
     ::grpc::ClientContext context;
+    setDeadline(context);
     virtDrone::runtime::Empty request;
     virtDrone::runtime::SensorFrame response;
-    stub_->ReadSensors(&context, request, &response);
+    checkRpcStatus(stub_->ReadSensors(&context, request, &response), "ReadSensors");
     return FromProto(response);
 }
 
 void GrpcSimulationGatewayClient::applyActuators(const ActuatorFrame& actuator_frame) {
     ::grpc::ClientContext context;
+    setDeadline(context);
     virtDrone::runtime::ActuatorFrame request = ToProto(actuator_frame);
     virtDrone::runtime::Empty response;
-    stub_->ApplyActuators(&context, request, &response);
+    checkRpcStatus(stub_->ApplyActuators(&context, request, &response), "ApplyActuators");
+}
+
+void GrpcSimulationGatewayClient::enterFailsafe() {
+    ::grpc::ClientContext context;
+    setDeadline(context);
+    virtDrone::runtime::Empty request;
+    virtDrone::runtime::Empty response;
+    checkRpcStatus(stub_->EnterFailsafe(&context, request, &response), "EnterFailsafe");
 }
 
 void GrpcSimulationGatewayClient::step(double dt_s) {
     ::grpc::ClientContext context;
+    setDeadline(context);
     virtDrone::runtime::StepRequest request;
     request.set_dt_s(dt_s);
     virtDrone::runtime::Empty response;
-    stub_->Step(&context, request, &response);
+    checkRpcStatus(stub_->Step(&context, request, &response), "Step");
+}
+
+int RunControlSession(
+    SimulationGateway& gateway,
+    const std::string& altitude_config_file,
+    const std::string& attitude_config_file,
+    const std::string& mission_file,
+    uint64_t steps,
+    double dt_s,
+    const std::filesystem::path& logs_dir) {
+    return RunControlSession(gateway, gateway, [&gateway](double dt) { gateway.step(dt); },
+                             altitude_config_file, attitude_config_file, mission_file, steps, dt_s, logs_dir);
 }
 
 GrpcSimulationGatewayService::GrpcSimulationGatewayService(SimulationGateway& gateway)
@@ -183,7 +252,11 @@ std::unique_ptr<SimulationGateway> CreateControlGateway(ControlBackend backend, 
     ::grpc::ServerContext*,
     const virtDrone::runtime::Empty*,
     virtDrone::runtime::SensorFrame* response) {
-    *response = ToProto(gateway_.readSensors());
+    try {
+        *response = ToProto(gateway_.readSensors());
+    } catch (const std::exception& error) {
+        return ::grpc::Status(::grpc::StatusCode::INTERNAL, error.what());
+    }
     return ::grpc::Status::OK;
 }
 
@@ -191,7 +264,25 @@ std::unique_ptr<SimulationGateway> CreateControlGateway(ControlBackend backend, 
     ::grpc::ServerContext*,
     const virtDrone::runtime::ActuatorFrame* request,
     virtDrone::runtime::Empty*) {
-    gateway_.applyActuators(FromProto(*request));
+    try {
+        gateway_.applyActuators(FromProto(*request));
+    } catch (const std::logic_error& error) {
+        return ::grpc::Status(::grpc::StatusCode::FAILED_PRECONDITION, error.what());
+    } catch (const std::exception& error) {
+        return ::grpc::Status(::grpc::StatusCode::INTERNAL, error.what());
+    }
+    return ::grpc::Status::OK;
+}
+
+::grpc::Status GrpcSimulationGatewayService::EnterFailsafe(
+    ::grpc::ServerContext*,
+    const virtDrone::runtime::Empty*,
+    virtDrone::runtime::Empty*) {
+    try {
+        gateway_.enterFailsafe();
+    } catch (const std::exception& error) {
+        return ::grpc::Status(::grpc::StatusCode::INTERNAL, error.what());
+    }
     return ::grpc::Status::OK;
 }
 
@@ -199,7 +290,18 @@ std::unique_ptr<SimulationGateway> CreateControlGateway(ControlBackend backend, 
     ::grpc::ServerContext*,
     const virtDrone::runtime::StepRequest* request,
     virtDrone::runtime::Empty*) {
-    gateway_.step(request->dt_s());
+    if (!std::isfinite(request->dt_s()) || request->dt_s() <= 0.0 || request->dt_s() > 1.0) {
+        return ::grpc::Status(::grpc::StatusCode::INVALID_ARGUMENT, "invalid simulator timestep");
+    }
+    try {
+        gateway_.step(request->dt_s());
+    } catch (const std::invalid_argument& error) {
+        return ::grpc::Status(::grpc::StatusCode::INVALID_ARGUMENT, error.what());
+    } catch (const std::logic_error& error) {
+        return ::grpc::Status(::grpc::StatusCode::FAILED_PRECONDITION, error.what());
+    } catch (const std::runtime_error& error) {
+        return ::grpc::Status(::grpc::StatusCode::INTERNAL, error.what());
+    }
     return ::grpc::Status::OK;
 }
 

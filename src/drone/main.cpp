@@ -2,6 +2,7 @@
 #include <filesystem>
 #include <iostream>
 #include <memory>
+#include <stdexcept>
 #include <string>
 
 #include "drone/runtime/control_session.h"
@@ -114,12 +115,20 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    return drone::runtime::RunControlSession(
-        *gateway,
-        altitude_config_file,
-        attitude_config_file,
-        mission_file,
-        steps,
-        dt_s,
-        output_logs_dir);
+    try {
+        return drone::runtime::RunControlSession(
+            *gateway,
+            altitude_config_file,
+            attitude_config_file,
+            mission_file,
+            steps,
+            dt_s,
+            output_logs_dir);
+    } catch (const std::runtime_error& error) {
+        std::cerr << "Control session failed: " << error.what() << std::endl;
+        return 1;
+    } catch (const std::invalid_argument& error) {
+        std::cerr << "Control session failed: " << error.what() << std::endl;
+        return 1;
+    }
 }

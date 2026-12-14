@@ -73,6 +73,7 @@ add_library(drone
     src/drone/model/sensors/temperature_sensor.cpp
     src/drone/model/components/elect_motor.cpp
     src/drone/config/attitude_controller_config.cpp
+    src/drone/runtime/control_session.cpp
 )
 
 target_link_libraries(drone
@@ -82,7 +83,6 @@ target_link_libraries(drone
 
 add_library(drone_transport
     src/drone/runtime/simulation_gateway_grpc.cpp
-    src/drone/runtime/control_session.cpp
 )
 
 target_include_directories(drone_transport
@@ -108,6 +108,7 @@ add_library(simulator
     src/simulator/physics/gps_sim.cpp
     src/simulator/physics/thrust_model.cpp
     src/simulator/physics/force_dynamics.cpp
+    src/simulator/physics/rotation_dynamics.cpp
     src/simulator/simulation_base.cpp
     src/simulator/quadrosimulator.cpp
 )

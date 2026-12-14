@@ -4,6 +4,11 @@ package virtDrone.runtime;
 
 message Empty {}
 
+message SensorHealth {
+  bool valid = 1;
+  double sample_time_s = 2;
+}
+
 message SensorFrame {
   double altitude_m = 1;
   double position_enu_x_m = 2;
@@ -24,6 +29,13 @@ message SensorFrame {
   double yaw_rad = 17;
   double pitch_rad = 18;
   double roll_rad = 19;
+  double battery_current_a = 20;
+  double battery_temperature_c = 21;
+  double timestamp_s = 22;
+  SensorHealth gps_health = 23;
+  SensorHealth attitude_health = 24;
+  SensorHealth battery_health = 25;
+  SensorHealth motor_health = 26;
 }
 
 message ActuatorFrame {
@@ -67,5 +79,6 @@ message StepRequest {
 service SimulationGateway {
   rpc ReadSensors(Empty) returns (SensorFrame);
   rpc ApplyActuators(ActuatorFrame) returns (Empty);
+  rpc EnterFailsafe(Empty) returns (Empty);
   rpc Step(StepRequest) returns (Empty);
 }

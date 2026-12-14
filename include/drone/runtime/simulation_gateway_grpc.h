@@ -24,6 +24,7 @@ public:
 
     SensorFrame readSensors() const override;
     void applyActuators(const ActuatorFrame& actuator_frame) override;
+    void enterFailsafe() override;
     void step(double dt_s) override;
 
 private:
@@ -42,6 +43,11 @@ public:
     ::grpc::Status ApplyActuators(
         ::grpc::ServerContext* context,
         const virtDrone::runtime::ActuatorFrame* request,
+        virtDrone::runtime::Empty* response) override;
+
+    ::grpc::Status EnterFailsafe(
+        ::grpc::ServerContext* context,
+        const virtDrone::runtime::Empty* request,
         virtDrone::runtime::Empty* response) override;
 
     ::grpc::Status Step(

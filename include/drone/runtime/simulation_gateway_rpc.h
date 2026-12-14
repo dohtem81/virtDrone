@@ -10,6 +10,7 @@ public:
     virtual ~SimulationGatewayRpcService() = default;
     virtual SensorFrame ReadSensors() const = 0;
     virtual void ApplyActuators(const ActuatorFrame& actuator_frame) = 0;
+    virtual void EnterFailsafe() = 0;
     virtual void Step(double dt_s) = 0;
 };
 
@@ -24,6 +25,10 @@ public:
 
     void applyActuators(const ActuatorFrame& actuator_frame) override {
         service_.ApplyActuators(actuator_frame);
+    }
+
+    void enterFailsafe() override {
+        service_.EnterFailsafe();
     }
 
     void step(double dt_s) override {
@@ -45,6 +50,10 @@ public:
 
     void ApplyActuators(const ActuatorFrame& actuator_frame) override {
         gateway_.applyActuators(actuator_frame);
+    }
+
+    void EnterFailsafe() override {
+        gateway_.enterFailsafe();
     }
 
     void Step(double dt_s) override {

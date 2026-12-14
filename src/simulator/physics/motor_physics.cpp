@@ -84,7 +84,9 @@ void MotorPhysics::updateTemperature(drone::model::components::ElecMotor& motor,
     // Map temperature to counts for the sensor
     motor.getTempSensor().setLastCountsReading(
         static_cast<uint64_t>(Utils::mapRange(
-            new_temp,
+            std::clamp(new_temp,
+                       motor.getTempSensor().getRanges()->min_temperature,
+                       motor.getTempSensor().getRanges()->max_temperature),
             motor.getTempSensor().getRanges()->min_temperature,
             motor.getTempSensor().getRanges()->max_temperature,
             motor.getTempSensor().getType().counts_range.min,
